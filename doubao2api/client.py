@@ -9,16 +9,21 @@ Supports three endpoint families:
 import base64
 import hashlib
 import hmac as hmac_mod
+import ipaddress
 import json
 import logging
+import time
 import uuid
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from io import BytesIO
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Union
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import aiohttp
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from PIL import Image, UnidentifiedImageError
 
 from .qr_login import CHROME_VERSION, CHROMIUM_BUILD
 from .sse import iter_sse_events
@@ -29,10 +34,132 @@ if TYPE_CHECKING:
     from .captcha_handler import CaptchaHandler
 
 RISK_ERROR_CODES = {710022002, 710022004}
+FPLAY_KDF_SALT = base64.b64decode(
+    "TdTC5rgxYgkOUrPHpnM7pByyRiuCmrWKGWs521cXdST0m69/COjWjSanLjfBqVovHwWlGJKu8pSXMrYqOKrdWA=="
+)
+FPLAY_API_HOST_SUFFIXES = (".snssdk.com",)
+FPLAY_MEDIA_HOST_SUFFIXES = (
+    ".douyin.com",
+    ".douyinvod.com",
+    ".bytecdn.cn",
+    ".snssdk.com",
+    ".bytedance.com",
+)
 
 
 class DoubaoChatError(RuntimeError):
     pass
+
+
+class DoubaoVideoRejectedError(DoubaoChatError):
+    def __init__(self, code: str, public_message: str) -> None:
+        self.code = str(code or "doubao_video_rejected")[:64]
+        self.public_message = str(public_message or "豆包拒绝了当前视频请求。")[:500]
+        super().__init__(f"{self.code}: {self.public_message}")
+
+
+def _bounded_response_texts(value: Any) -> List[str]:
+    """Extract bounded human-readable upstream text without returning payloads."""
+    result: List[str] = []
+    seen: set[str] = set()
+    for item in _walk_json_values(value):
+        if not isinstance(item, str):
+            continue
+        text = " ".join(item.split()).strip()
+        if not 4 <= len(text) <= 500 or text in seen:
+            continue
+        if text.startswith(("http://", "https://", "data:")):
+            continue
+        if not any(character.isalpha() or "\u4e00" <= character <= "\u9fff" for character in text):
+            continue
+        seen.add(text)
+        result.append(text)
+    return result[:100]
+
+
+def _raise_if_video_response_rejected(value: Any) -> None:
+    """Classify textual provider replies instead of polling them forever."""
+    for item in _walk_json_values(value):
+        if not isinstance(item, dict):
+            continue
+        raw_code = item.get("error_code")
+        try:
+            risk_code = int(raw_code)
+        except (TypeError, ValueError):
+            continue
+        if risk_code not in RISK_ERROR_CODES:
+            continue
+        extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+        raise DoubaoRateLimitError(
+            risk_code,
+            str(item.get("error_msg") or "Doubao risk control rejected the request"),
+            extra,
+        )
+    texts = _bounded_response_texts(value)
+    joined = "\n".join(texts)
+    lowered = joined.lower()
+    exact_markers = (
+        "专业版加强套餐专属能力",
+        "开通加强套餐",
+        "premium enhanced plan",
+    )
+    if any(marker.lower() in lowered for marker in exact_markers) or (
+        "加强套餐" in joined and any(word in joined for word in ("专属", "开通", "继续为你服务"))
+    ):
+        raise DoubaoVideoRejectedError(
+            "doubao_membership_required",
+            "当前豆包账号不支持请求的时长。",
+        )
+    face_markers = ("肖像保护", "real person face")
+    face_rejected = any(marker.lower() in lowered for marker in face_markers) or (
+        any(marker in joined for marker in ("真人脸", "真人面孔"))
+        and "暂不支持" in joined
+        and "参考" in joined
+    )
+    if face_rejected:
+        public = next(
+            (
+                text
+                for text in texts
+                if any(marker.lower() in text.lower() for marker in face_markers)
+                or (
+                    any(marker in text for marker in ("真人脸", "真人面孔"))
+                    and "暂不支持" in text
+                )
+            ),
+            "Seedance 2.0 暂不支持真人脸素材作为参考，请更换参考图或改用文生视频。",
+        )
+        raise DoubaoVideoRejectedError(
+            "doubao_face_ref_unsupported",
+            public,
+        )
+    rejection_markers = ("暂不支持", "无法生成", "不能生成", "请换张参考图", "内容不符合")
+    public = next(
+        (
+            text
+            for text in texts
+            if any(marker in text for marker in rejection_markers)
+        ),
+        "",
+    )
+    if public:
+        raise DoubaoVideoRejectedError("doubao_content_rejected", public)
+
+
+def _raise_if_video_membership_required(value: Any) -> None:
+    """Backward-compatible focused detector used by existing integrations."""
+    _raise_if_video_response_rejected(value)
+
+
+def _image_dimensions(image_bytes: bytes) -> tuple[int, int]:
+    try:
+        with Image.open(BytesIO(image_bytes)) as source_image:
+            width, height = map(int, source_image.size)
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise DoubaoChatError("Image upload rejected: invalid image data") from exc
+    if width <= 0 or height <= 0 or width * height > 100_000_000:
+        raise DoubaoChatError("Image upload rejected: invalid image dimensions")
+    return width, height
 
 
 class DoubaoRateLimitError(DoubaoChatError):
@@ -55,6 +182,104 @@ class DoubaoRateLimitError(DoubaoChatError):
             decision = {}
         self.verify_data: str = decision_str if decision.get("type") == "verify" else ""
         super().__init__(f"Rate limited ({code}): {msg}")
+
+
+def _urlsafe_b64decode(value: str) -> bytes:
+    raw = str(value or "").strip()
+    return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+
+
+def _trusted_https_url(value: str, suffixes: tuple[str, ...]) -> str:
+    raw = str(value or "").strip()
+    parsed = urlparse(raw)
+    host = str(parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or not host:
+        raise DoubaoChatError("untrusted Doubao media URL")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise DoubaoChatError("IP-address Doubao media URL is not allowed")
+    if not any(host.endswith(suffix) for suffix in suffixes):
+        raise DoubaoChatError("unexpected Doubao media host")
+    return raw
+
+
+def _decipher_fplay_url(value: str, key_seed: str) -> str:
+    encrypted = _urlsafe_b64decode(value)
+    if len(encrypted) <= 20:
+        raise DoubaoChatError("invalid encrypted Doubao media URL")
+    seed = _urlsafe_b64decode(key_seed)
+    derived = hashlib.sha512(hashlib.sha512(seed).digest() + FPLAY_KDF_SALT).digest()
+    decryptor = Cipher(
+        algorithms.AES(derived[:16]), modes.CBC(derived[16:32])
+    ).decryptor()
+    plaintext = decryptor.update(encrypted[4:]) + decryptor.finalize()
+    padding = int(plaintext[-1]) if plaintext else 0
+    if padding < 1 or padding > 16 or plaintext[-padding:] != bytes([padding]) * padding:
+        raise DoubaoChatError("invalid Doubao media URL padding")
+    return _trusted_https_url(
+        plaintext[:-padding].decode("utf-8").strip(), FPLAY_MEDIA_HOST_SUFFIXES
+    )
+
+
+def _unwatermarked_fallback_url(value: str) -> str:
+    """Build the current Doubao original-resource lookup URL.
+
+    Doubao's browser response supplies a signed ``fallback_api``.  Keep its
+    signature and account-scoped query intact, but select the same original
+    delivery contract as the current web client instead of the edited preview
+    stream.
+    """
+    fallback = _trusted_https_url(value, FPLAY_API_HOST_SUFFIXES)
+    parsed = urlparse(fallback)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    if not query.get("key_seed"):
+        raise DoubaoChatError("Doubao original resource key is missing")
+    query.pop("force_fids", None)
+    query.update(
+        {
+            "channel": ["no"],
+            "codec_type": ["8"],
+            "logo_type": ["unwatermarked"],
+        }
+    )
+    return parsed._replace(query=urlencode(query, doseq=True)).geturl()
+
+
+def _video_info_data(payload: Any) -> Dict[str, Any]:
+    """Accept both known fallback response envelopes without guessing media."""
+    if not isinstance(payload, dict):
+        return {}
+    video_info = payload.get("video_info")
+    if not isinstance(video_info, dict):
+        nested = payload.get("data")
+        video_info = nested.get("video_info") if isinstance(nested, dict) else None
+    if not isinstance(video_info, dict):
+        video_info = payload
+    data = video_info.get("data") if isinstance(video_info, dict) else None
+    return data if isinstance(data, dict) else video_info
+
+
+def _find_key_seed(value: Any) -> str:
+    for item in _walk_json_values(value):
+        if isinstance(item, dict) and str(item.get("key_seed") or "").strip():
+            return str(item["key_seed"]).strip()
+    return ""
+
+
+def _decode_original_video_url(value: str, key_seed: str) -> str:
+    raw = str(value or "").strip()
+    if raw.startswith("https://"):
+        return _trusted_https_url(raw, FPLAY_MEDIA_HOST_SUFFIXES)
+    try:
+        decoded = _urlsafe_b64decode(raw).decode("utf-8").strip()
+    except (UnicodeDecodeError, ValueError):
+        decoded = ""
+    if decoded.startswith("https://"):
+        return _trusted_https_url(decoded, FPLAY_MEDIA_HOST_SUFFIXES)
+    return _decipher_fplay_url(raw, key_seed)
 
 
 @dataclass
@@ -180,6 +405,38 @@ class VideoGenerationResult:
     """Result of a video generation call."""
     videos: List[GeneratedVideo] = field(default_factory=list)
     prompt: str = ""
+    conversation_id: str = ""
+    # Sanitized proof that the browser submitted through the real AI Creation
+    # video composer.  This intentionally contains no prompt, cookie, account,
+    # request URL or signed provider payload.
+    submission_contract: Dict[str, Any] = field(default_factory=dict)
+
+
+def _walk_json_values(value: Any, *, _depth: int = 0) -> Iterator[Any]:
+    """Walk nested API values, including JSON serialized inside strings.
+
+    Doubao's SSE envelope serializes ``event_data`` and some message content as
+    JSON strings.  Walking dictionaries alone therefore misses identifiers and
+    media returned by the current web protocol.  Keep the recursion bounded so
+    an upstream payload cannot create unbounded parser work.
+    """
+    if _depth > 12:
+        return
+    yield value
+    if isinstance(value, dict):
+        for child in value.values():
+            yield from _walk_json_values(child, _depth=_depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_json_values(child, _depth=_depth + 1)
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                decoded = json.loads(stripped)
+            except json.JSONDecodeError:
+                return
+            yield from _walk_json_values(decoded, _depth=_depth + 1)
 
 
 @dataclass
@@ -332,6 +589,7 @@ class DoubaoChatClient:
         timeout_seconds: int = 120,
         captcha_handler: Union[None, str, "CaptchaHandler"] = "auto",
         max_captcha_retries: int = 3,
+        proxy_url: str = "",
     ) -> None:
         """
         Args:
@@ -354,6 +612,7 @@ class DoubaoChatClient:
         self.fp = fp
         self.bot_id = bot_id
         self.max_captcha_retries = max_captcha_retries
+        self.proxy_url = str(proxy_url or "").strip()
         # Use sock_read for SSE streams (reset on each chunk/heartbeat).
         # total=None avoids cutting off long expert-mode responses that
         # can exceed 3-4 minutes with multiple search rounds.
@@ -361,6 +620,8 @@ class DoubaoChatClient:
             total=None, sock_read=timeout_seconds
         )
         self._session: Optional[aiohttp.ClientSession] = None
+        self.last_video_diagnostics: List[Dict[str, Any]] = []
+        self.last_video_raw: str = ""
 
         # Resolve captcha handler
         if captcha_handler == "auto":
@@ -428,25 +689,28 @@ class DoubaoChatClient:
 
     def _security_params(self) -> Dict[str, str]:
         params = {
-            "aid": "582478",
-            "real_aid": "582478",
+            # Keep the direct upload/poll transport aligned with the current
+            # Doubao web client.  Video submission itself is made inside a
+            # real browser page so the site's fetch hook can add a_bogus.
+            "aid": "497858",
+            "real_aid": "497858",
             "device_id": self.device_id,
-            "tea_uuid": self.device_id,
+            "tea_uuid": self.web_id,
             "web_id": self.web_id,
             "device_platform": "web",
+            "doubao_device_platform": "web",
+            "web_platform": "browser",
             "language": "zh",
-            "region": "CN",
-            "sys_region": "CN",
+            "region": "US",
+            "sys_region": "US",
             "pkg_type": "release_version",
             "version_code": "20800",
-            "pc_version": "2.1.7",
-            "chromium_version": CHROMIUM_BUILD,
-            "client_platform": "pc_client",
-            "runtime": "web",
-            "runtime_version": "3.5.4",
+            "pc_version": "3.29.1",
+            "doubao_pc_version": "3.29.1",
             "samantha_web": "1",
             "use-olympus-account": "1",
             "fp": self.fp,
+            "tz_name": "Asia/Shanghai",
             "web_tab_id": str(uuid.uuid4()),
         }
         # Only include msToken if we have a real one;
@@ -904,15 +1168,23 @@ class DoubaoChatClient:
                                 "name": img.get("name", "image.png"),
                                 "uri": img["uri"],
                                 "image_ori": {
-                                    "url": img["cdn_url"],
-                                    "width": int(img.get("width", 64)),
-                                    "height": int(img.get("height", 64)),
-                                    "format": img.get("format", "png"),
+                                    # Match the current browser request.  A
+                                    # synthetic 64x64 geometry makes a group
+                                    # of portrait references look square to
+                                    # Seedance and can override the requested
+                                    # output ratio upstream.
+                                    "url": "",
+                                    "width": int(img["width"]),
+                                    "height": int(img["height"]),
+                                    "format": "",
                                     "url_formats": {},
                                 },
                             },
                             "parse_state": 0,
-                            "review_state": 0,
+                            "review_state": 1,
+                            "upload_status": 1,
+                            "progress": 100,
+                            "src": "",
                         }],
                     },
                     "pc_event_block": "",
@@ -1547,6 +1819,8 @@ class DoubaoChatClient:
         Returns:
             VideoGenerationResult with list of generated videos.
         """
+        self.last_video_diagnostics = []
+        self.last_video_raw = ""
         content_dict: Dict[str, Any] = {"text": prompt}
         if ratio:
             content_dict["ratio"] = ratio
@@ -1617,6 +1891,10 @@ class DoubaoChatClient:
                     f"generate_video failed ({resp.status}): {error_text[:500]}"
                 )
             raw = (await resp.read()).decode("utf-8", errors="replace")
+        self.last_video_raw = raw
+        self.last_video_diagnostics.append(
+            {"phase": "submit", "events": self._summarize_video_sse(raw)}
+        )
 
         # Extract task_id from fin_reason in CMPL events
         task_id = self._extract_async_task_id(raw)
@@ -1651,9 +1929,431 @@ class DoubaoChatClient:
         # Phase 2: Poll /samantha/chat/async/stream for video result
         return await self._poll_async_video(task_id, prompt, timeout)
 
+    async def generate_video_current(
+        self,
+        prompt: str,
+        ratio: str = "9:16",
+        duration: int = 4,
+        timeout: float = 360,
+        image_attachments: Optional[List[Dict[str, str]]] = None,
+    ) -> "VideoGenerationResult":
+        """Generate with the current web protocol and optional image reference."""
+        duration = max(4, min(15, int(duration)))
+        created_ms = int(time.time() * 1000)
+        if len(image_attachments or []) > 10:
+            raise DoubaoChatError("Seedance Mini accepts at most 10 reference images")
+        ratio_direction = {
+            "9:16": "严格竖屏",
+            "16:9": "严格横屏",
+            "1:1": "严格方形",
+        }.get(str(ratio), f"严格保持 {ratio}")
+        reference_order = (
+            f"，参考图编号严格按附件顺序：@image1 到 "
+            f"@image{len(image_attachments or [])}"
+            if image_attachments
+            else ""
+        )
+        # The current Doubao web protocol persists ``chat_ability`` but the
+        # planning agent can still choose an adaptive canvas from square
+        # reference sheets unless the same output contract is present in the
+        # user-visible instruction.  Keep the typed field authoritative and
+        # repeat only this technical constraint in natural language.
+        content_blocks = self._build_completion_content_blocks(
+            (
+                f"生成视频：{prompt}，{duration}s，画面比例 {ratio}，"
+                f"{ratio_direction}，禁止自适应比例或方形裁切"
+                f"{reference_order}"
+            ),
+            image_attachments=image_attachments,
+        )
+        payload = {
+            "client_meta": {
+                "local_conversation_id": (
+                    f"local_{uuid.uuid4().int % (10 ** 16):016d}"
+                ),
+                "conversation_id": "",
+                "bot_id": EXTENSION_BOT_ID,
+                "last_section_id": "",
+                "last_message_index": None,
+            },
+            "messages": [
+                {
+                    "local_message_id": str(uuid.uuid1()),
+                    "content_block": content_blocks,
+                    "message_status": 0,
+                }
+            ],
+            "option": {
+                "send_message_scene": "",
+                "create_time_ms": created_ms,
+                "collect_id": "",
+                "is_audio": False,
+                "answer_with_suggest": False,
+                "tts_switch": False,
+                "need_deep_think": 0,
+                "click_clear_context": False,
+                "from_suggest": False,
+                "is_regen": False,
+                "is_replace": False,
+                "is_from_click_option": False,
+                "is_from_click_softlink": False,
+                "disable_sse_cache": False,
+                "select_text_action": "",
+                "is_select_text": False,
+                "resend_for_regen": False,
+                "scene_type": 0,
+                "unique_key": str(uuid.uuid4()),
+                "start_seq": 0,
+                "need_create_conversation": True,
+                "conversation_init_option": {"need_ack_conversation": True},
+                "regen_query_id": [],
+                "edit_query_id": [],
+                "regen_instruction": "",
+                "no_replace_for_regen": False,
+                "message_from": 0,
+                "shared_app_name": "",
+                "shared_app_id": "",
+                "sse_recv_event_options": {"support_chunk_delta": True},
+                "is_ai_playground": False,
+                "is_old_user": True,
+                "recovery_option": {
+                    "is_recovery": False,
+                    "req_create_time_sec": created_ms // 1000,
+                    "append_sse_event_scene": 0,
+                },
+                "message_storage_type": 0,
+            },
+            "chat_ability": {
+            "ability_type": 17,
+            "ability_param": json.dumps(
+                {
+                    "ratio": ratio,
+                    "model": "seedance_v2.0_mini",
+                    "duration": duration,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            },
+            "ext": {
+                "answer_with_suggest": "0",
+                "fp": str(self.fp or ""),
+                "sub_conv_firstmet_type": "1",
+                "collection_id": "",
+                "conversation_init_option": json.dumps(
+                    {"need_ack_conversation": True}, separators=(",", ":")
+                ),
+                "commerce_credit_config_enable": "0",
+            },
+            "user_context": [],
+        }
+
+        params = self._security_params()
+        url = f"{self.BASE_URL}/chat/completion?{urlencode(params)}"
+        headers = {
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+            "x-tt-passport-csrf-token": (
+                self.cookies.get("passport_csrf_token")
+                or self.cookies.get("passport_csrf_token_default")
+                or ""
+            ),
+        }
+        self.last_video_diagnostics = []
+        self.last_video_raw = ""
+        result = VideoGenerationResult(prompt=prompt)
+        captured_events: List[Dict[str, Any]] = []
+
+        async with self.session.post(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+            proxy=self.proxy_url or None,
+        ) as response:
+            if response.status != 200:
+                body = await response.text()
+                raise DoubaoChatError(
+                    f"current video request failed ({response.status}): {body[:500]}"
+                )
+            async for event in iter_sse_events(response.content):
+                data = event.get("json")
+                if not isinstance(data, dict):
+                    continue
+                captured_events.append({"event": event.get("event", ""), "data": data})
+                for value in _walk_json_values(data):
+                    if not isinstance(value, dict):
+                        continue
+                    if not result.conversation_id:
+                        conversation_id = str(value.get("conversation_id") or "").strip()
+                        if conversation_id and conversation_id != "0":
+                            result.conversation_id = conversation_id
+                    video_url = str(value.get("video_url") or "")
+                    if not video_url:
+                        candidate = str(value.get("url") or "")
+                        if candidate.startswith("https://") and any(
+                            marker in candidate.lower() for marker in (".mp4", "video")
+                        ):
+                            video_url = candidate
+                    if video_url and not any(item.video_url == video_url for item in result.videos):
+                        result.videos.append(
+                            GeneratedVideo(
+                                video_url=video_url,
+                                cover_url=str(value.get("cover_url") or ""),
+                                width=int(value.get("width") or 0),
+                                height=int(value.get("height") or 0),
+                                duration=float(value.get("duration") or duration),
+                            )
+                        )
+        self.last_video_raw = "\n".join(
+            json.dumps(item, ensure_ascii=False) for item in captured_events
+        )
+        if not result.videos:
+            _raise_if_video_response_rejected(captured_events)
+        nested_keys: set[str] = set()
+        response_codes: set[str] = set()
+        response_flags: set[str] = set()
+        diagnostic_tokens = {
+            "captcha": ("captcha", "验证码", "验证"),
+            "quota": ("额度", "上限", "免费次数", "quota"),
+            "overloaded": ("服务过载", "繁忙", "稍后重试", "overload"),
+            "video": ("视频", "video"),
+            "generation_failed": ("生成失败", "无法生成", "failed"),
+            "login": ("登录", "login"),
+        }
+        for captured in captured_events:
+            for value in _walk_json_values(captured.get("data")):
+                if isinstance(value, dict):
+                    nested_keys.update(str(key) for key in value.keys())
+                    for code_key in ("error_code", "status_code", "code"):
+                        code = value.get(code_key)
+                        if isinstance(code, (int, float)) or (
+                            isinstance(code, str) and code.strip().isdigit()
+                        ):
+                            response_codes.add(f"{code_key}:{code}")
+                elif isinstance(value, str):
+                    lowered = value.lower()
+                    for label, tokens in diagnostic_tokens.items():
+                        if any(token.lower() in lowered for token in tokens):
+                            response_flags.add(label)
+        self.last_video_diagnostics = [
+            {
+                "protocol": "chat/completion",
+                "model": "seedance_v2.0_mini",
+                "duration": duration,
+                "ratio": ratio,
+                "event_count": len(captured_events),
+                "event_names": sorted(
+                    {str(item.get("event") or "") for item in captured_events}
+                ),
+                "event_types": sorted(
+                    {
+                        str(item.get("data", {}).get("event_type"))
+                        for item in captured_events
+                        if isinstance(item.get("data"), dict)
+                        and item.get("data", {}).get("event_type") is not None
+                    }
+                ),
+                "conversation_id_found": bool(result.conversation_id),
+                # Keep actionable bounded classifications before the verbose
+                # key inventory. The isolated GMV helper deliberately truncates
+                # exception text and must still see quota/auth/risk signals.
+                "response_codes": sorted(response_codes)[:20],
+                "response_flags": sorted(response_flags),
+                "nested_keys": sorted(nested_keys)[:80],
+            }
+        ]
+        return result
+
+    async def fetch_generated_videos(
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 20,
+    ) -> "VideoGenerationResult":
+        """Fetch one persisted conversation over HTTP and extract video outputs."""
+        payload = {
+            "cmd": 3100,
+            "uplink_body": {
+                "pull_singe_chain_uplink_body": {
+                    "conversation_id": str(conversation_id),
+                    "anchor_index": 9007199254740991,
+                    "conversation_type": 3,
+                    "direction": 1,
+                    "limit": max(1, min(int(limit), 100)),
+                    "ext": {},
+                    "filter": {"index_list": []},
+                    "evaluate_ab_params": "",
+                    "evaluate_common_params": "",
+                }
+            },
+            "sequence_id": str(uuid.uuid4()),
+            "channel": 2,
+            "version": "1",
+        }
+        url = f"{self.BASE_URL}/im/chain/single?{urlencode(self._security_params())}"
+        async with self.session.post(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/json; encoding=utf-8",
+                "Agw-Js-Conv": "str",
+            },
+            proxy=self.proxy_url or None,
+        ) as response:
+            body = await response.text()
+            if response.status != 200:
+                raise DoubaoChatError(
+                    f"conversation fetch failed ({response.status}): {body[:500]}"
+                )
+            try:
+                data = json.loads(body)
+            except json.JSONDecodeError as exc:
+                raise DoubaoChatError("conversation fetch returned non-JSON") from exc
+        self.last_video_raw = body
+
+        # Preserve the durable lookup key even when this poll has no media yet.
+        # Callers must be able to continue polling the same accepted request.
+        result = VideoGenerationResult(conversation_id=str(conversation_id))
+
+        found_edited_video = False
+        last_original_error: DoubaoChatError | None = None
+        for item in _walk_json_values(data):
+            if not isinstance(item, dict) or not item.get("video_model"):
+                continue
+            model = item["video_model"]
+            if isinstance(model, str):
+                try:
+                    model = json.loads(model)
+                except json.JSONDecodeError:
+                    continue
+            if not isinstance(model, dict):
+                continue
+            best: tuple[int, str, dict[str, Any]] | None = None
+            for details in (model.get("video_list") or {}).values():
+                if not isinstance(details, dict) or not details.get("main_url"):
+                    continue
+                try:
+                    candidate_url = base64.b64decode(details["main_url"]).decode("utf-8")
+                except Exception:
+                    continue
+                score = int(details.get("vwidth") or 0) * int(details.get("vheight") or 0)
+                if best is None or score > best[0]:
+                    best = (score, candidate_url, details)
+            if best is None:
+                continue
+            found_edited_video = True
+            try:
+                original_url, original_details = await self._fetch_original_video(model)
+            except DoubaoChatError as exc:
+                last_original_error = exc
+                continue
+            if any(video.video_url == original_url for video in result.videos):
+                continue
+            details = original_details or best[2]
+            result.videos.append(
+                GeneratedVideo(
+                    video_url=original_url,
+                    width=int(details.get("vwidth") or 0),
+                    height=int(details.get("vheight") or 0),
+                    duration=float(model.get("video_duration") or 0),
+                )
+            )
+        if found_edited_video and not result.videos and last_original_error is not None:
+            raise last_original_error
+        if not result.videos:
+            _raise_if_video_response_rejected(data)
+        return result
+
+    async def _fetch_original_video(
+        self, video_model: Dict[str, Any]
+    ) -> tuple[str, Dict[str, Any]]:
+        """Resolve Doubao's original generated resource, never an overlay edit.
+
+        The normal ``video_list`` URL is an edited delivery with a dynamic
+        logo.  The model's signed fallback endpoint exposes encrypted original
+        resource URLs.  We request the HEVC source contract and decrypt only
+        trusted ByteDance media hosts.  If that contract changes, generation
+        fails closed so GMV can retry/fail over instead of publishing a
+        watermarked asset.
+        """
+        original_api = _unwatermarked_fallback_url(
+            str(video_model.get("fallback_api") or "")
+        )
+        async with self.session.get(
+            original_api,
+            headers={"Accept": "application/json, text/plain, */*"},
+            proxy=self.proxy_url or None,
+        ) as response:
+            if response.status != 200:
+                raise DoubaoChatError(
+                    f"Doubao original resource lookup failed ({response.status})"
+                )
+            try:
+                payload = await response.json(content_type=None)
+            except Exception as exc:
+                raise DoubaoChatError("Doubao original resource returned invalid JSON") from exc
+        data = _video_info_data(payload)
+        key_seed = _find_key_seed(payload)
+        candidates: list[tuple[int, str, Dict[str, Any]]] = []
+        video_list = data.get("video_list") if isinstance(data, dict) else None
+        entries = list(dict(video_list or {}).values()) if video_list else [data]
+        for details in entries:
+            if not isinstance(details, dict):
+                continue
+            score = int(details.get("vwidth") or 0) * int(details.get("vheight") or 0)
+            for field in ("main_url", "play_url", "backup_url_1"):
+                encrypted = str(details.get(field) or "")
+                if not encrypted:
+                    continue
+                try:
+                    candidate = _decode_original_video_url(encrypted, key_seed)
+                except (DoubaoChatError, UnicodeDecodeError, ValueError):
+                    continue
+                candidates.append((score, candidate, details))
+        if not candidates:
+            raise DoubaoChatError("Doubao original video resource is unavailable")
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1], candidates[0][2]
+
     def _extract_async_task_id(self, raw: str) -> Optional[str]:
         """Extract async task_id from SSE response (fin_reason.async_task.id)."""
         self._check_gateway_error(raw)
+
+        def find_task_id(value: Any, path: tuple[str, ...] = ()) -> Optional[str]:
+            if isinstance(value, str):
+                stripped = value.strip()
+                if stripped.startswith(("{", "[")):
+                    try:
+                        return find_task_id(json.loads(stripped), path)
+                    except json.JSONDecodeError:
+                        return None
+                return None
+            if isinstance(value, list):
+                for index, item in enumerate(value):
+                    found = find_task_id(item, (*path, str(index)))
+                    if found:
+                        return found
+                return None
+            if not isinstance(value, dict):
+                return None
+            for key, item in value.items():
+                lowered = str(key).lower()
+                next_path = (*path, lowered)
+                if lowered in {"task_id", "taskid", "async_task_id"} and isinstance(item, (str, int)):
+                    candidate = str(item).strip()
+                    if candidate:
+                        return candidate
+                if lowered == "id" and any("task" in part for part in path) and isinstance(item, (str, int)):
+                    candidate = str(item).strip()
+                    if candidate:
+                        return candidate
+                found = find_task_id(item, next_path)
+                if found:
+                    return found
+            return None
+
         for block in raw.split("\n\n"):
             if not block.strip():
                 continue
@@ -1662,6 +2362,9 @@ class DoubaoChatClient:
                     continue
                 try:
                     data = json.loads(line[5:].strip())
+                    generic_task_id = find_task_id(data)
+                    if generic_task_id:
+                        return generic_task_id
                     if data.get("event_type") != 2001:
                         continue
                     ed = json.loads(data["event_data"])
@@ -1709,7 +2412,51 @@ class DoubaoChatClient:
                 )
             raw = (await resp.read()).decode("utf-8", errors="replace")
 
+        self.last_video_diagnostics.append(
+            {"phase": "poll", "events": self._summarize_video_sse(raw)}
+        )
+
         return self._parse_video_sse(raw, prompt)
+
+    @staticmethod
+    def _summarize_video_sse(raw: str) -> List[Dict[str, Any]]:
+        """Return bounded diagnostics without request headers or session data."""
+        summary: List[Dict[str, Any]] = []
+        for block in raw.split("\n\n"):
+            for line in block.strip().split("\n"):
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    event = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    continue
+                item: Dict[str, Any] = {"event_type": event.get("event_type")}
+                event_data = event.get("event_data")
+                try:
+                    decoded = json.loads(event_data) if isinstance(event_data, str) else event_data
+                except json.JSONDecodeError:
+                    decoded = None
+                if isinstance(decoded, dict):
+                    message = decoded.get("message") or {}
+                    item["content_type"] = message.get("content_type")
+                    fin_reason = decoded.get("fin_reason")
+                    if fin_reason:
+                        item["fin_reason"] = fin_reason
+                    content = message.get("content")
+                    if isinstance(content, str) and len(content) <= 2000:
+                        try:
+                            content = json.loads(content)
+                        except json.JSONDecodeError:
+                            pass
+                    if isinstance(content, dict):
+                        text = content.get("text")
+                        if text:
+                            item["text"] = str(text)[:500]
+                        item["content_keys"] = sorted(str(key) for key in content.keys())[:30]
+                summary.append(item)
+                if len(summary) >= 50:
+                    return summary
+        return summary
 
     def _parse_video_sse(
         self, raw: str, prompt: str
@@ -2175,6 +2922,8 @@ class DoubaoChatClient:
 
         Returns dict with keys: uri, cdn_url, name, format, width, height.
         """
+        width, height = _image_dimensions(image_bytes)
+
         params = self._security_params()
         ext = filename.rsplit(".", 1)[-1] if "." in filename else "png"
 
@@ -2210,7 +2959,11 @@ class DoubaoChatClient:
             headers=upload_headers,
             timeout=aiohttp.ClientTimeout(total=60),
         ) as upload_session:
-            async with upload_session.post(upload_url, data=form) as resp:
+            async with upload_session.post(
+                upload_url,
+                data=form,
+                proxy=self.proxy_url or None,
+            ) as resp:
                 if resp.status != 200:
                     raise DoubaoChatError(
                         f"Image upload failed ({resp.status}): "
@@ -2237,6 +2990,7 @@ class DoubaoChatClient:
                 "expire_second": 3600,
             },
             headers={"Content-Type": "application/json"},
+            proxy=self.proxy_url or None,
         ) as resp:
             if resp.status != 200:
                 raise DoubaoChatError(
@@ -2259,8 +3013,8 @@ class DoubaoChatClient:
             "cdn_url": file_info["main_url"],
             "name": filename,
             "format": ext,
-            "width": "64",
-            "height": "64",
+            "width": str(width),
+            "height": str(height),
         }
 
     async def get_file_download_url(
